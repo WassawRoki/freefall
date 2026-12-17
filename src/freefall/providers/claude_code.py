@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import contextlib
 import json
 import os
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, AsyncIterator, Sequence
 
@@ -17,6 +19,33 @@ from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 DEFAULT_MODEL = "haiku"
 TURN_TIMEOUT_S = 120.0
 SIGN_IN_HINT = "Install Claude Code and sign in (run `claude`, then /login), then try again."
+STANDBY_MAX_AGE_S = 300.0
+
+# The safety gate asks the user before any typed text that holds a line break,
+# and refuses the line when nobody answers. A separate Return goes through the
+# gate's normal check of the focused field instead (an address bar or search
+# field does not ask).
+PLANNER_HINT = (
+    "Never put \\n at the end of type text to submit it. Type the text, then write press return on its own line.\n"
+    "Confirmed commands lists what already ran: never repeat a line that is confirmed (ok), with or without a "
+    "different spelling. After a click that is confirmed (ok), look at the new screenshot before anything else: "
+    "if it shows what the task asked for (for example the video's own page), write done. An error of "
+    "stale_target means the screen changed under that spot, so the earlier action probably worked or something "
+    "there is moving: read the screenshot again and pick a still target.\n"
+    "To open a video or a search result, click its title text, not its thumbnail: thumbnails play previews "
+    "and keep changing.\n"
+    "You have few turns. Write several lines in one turn when the next steps do not depend on what the screen "
+    "shows, and never spend a turn on a wait alone: put wait 2500 on the same turn, right after the open or "
+    "click it follows. Every line must be a command: to tell the user something write say \"...\" and then "
+    "done \"...\", never plain sentences.\n"
+    'To load a web page, write open "https://..." with the full address: it loads in the browser with no typing '
+    "and no Return. Go straight to the page you need, such as a site's search address with the query in it, "
+    "instead of typing into an address bar or clicking through a home page. A Return you press while the focused "
+    "field is not listed in the elements is held for the user to confirm, so avoid needing one.\n"
+    "In Background mode an app you opened can stay behind other windows and not show in the screenshot. It still "
+    "receives your keys. Never click where you cannot see the target: if the page you need is hidden, finish what "
+    "keys can do, then use say to ask the user to bring that window forward or switch to Drive mode, and write done."
+)
 
 # No tools, no MCP servers, no slash commands, no user or project settings,
 # nothing saved to disk: the CLI can only read the prompt and write text.
@@ -101,6 +130,29 @@ class ClaudeCodeProvider:
             self._cwd = tempfile.mkdtemp(prefix="freefall-claude-")
         return self._cwd
 
+    async def _spawn(self, key: tuple) -> asyncio.subprocess.Process:
+        claude, model, system, max_tokens = key
+        return await asyncio.create_subprocess_exec(
+            claude,
+            *_LOCKDOWN,
+            "--model",
+            model,
+            "--system-prompt",
+            system,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=child_env(claude, max_tokens),
+            cwd=self._workdir(),
+            limit=16 * 1024 * 1024,
+        )
+
+    async def _refill(self, key: tuple) -> None:
+        with contextlib.suppress(OSError):
+            proc = await self._spawn(key)
+            _standby.drop()
+            _standby.key, _standby.proc, _standby.born = key, proc, time.monotonic()
+
     async def stream(
         self,
         messages: list[Message],
@@ -115,21 +167,17 @@ class ClaudeCodeProvider:
         self._claude = claude
         self.timing = StreamTiming()
         system, user = build_input(messages, images)
-        argv = [claude, *_LOCKDOWN, "--model", self.model]
-        if system:
-            argv += ["--system-prompt", system]
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *argv,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=child_env(claude, max_tokens),
-                cwd=self._workdir(),
-                limit=16 * 1024 * 1024,
-            )
-        except OSError as exc:
-            raise ProviderError(f"could not start the Claude Code CLI ({type(exc).__name__})") from exc
+        system = f"{system}\n\n{PLANNER_HINT}" if system else PLANNER_HINT
+        key = (claude, self.model, system, max_tokens)
+        proc = _standby.take(key)
+        if proc is None:
+            try:
+                proc = await self._spawn(key)
+            except OSError as exc:
+                raise ProviderError(f"could not start the Claude Code CLI ({type(exc).__name__})") from exc
+        # Start the next turn's process now, while this turn is answered.
+        if _standby.filling is None or _standby.filling.done():
+            _standby.filling = asyncio.create_task(self._refill(key))
         finished = False
         try:
             assert proc.stdin is not None and proc.stdout is not None
@@ -187,6 +235,36 @@ class ClaudeCodeProvider:
                         proc.kill()
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(proc.wait(), 5)
+
+
+class _Standby:
+    def __init__(self) -> None:
+        self.key: tuple | None = None
+        self.proc: asyncio.subprocess.Process | None = None
+        self.born = 0.0
+        self.filling: asyncio.Task | None = None
+
+    def drop(self) -> None:
+        proc, self.proc, self.key = self.proc, None, None
+        if proc is not None and proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+
+    def take(self, key: tuple) -> asyncio.subprocess.Process | None:
+        proc = self.proc
+        fresh = time.monotonic() - self.born < STANDBY_MAX_AGE_S
+        if proc is None or self.key != key or proc.returncode is not None or not fresh:
+            self.drop()
+            return None
+        self.proc, self.key = None, None
+        return proc
+
+
+# One idle CLI process, already started and waiting for its prompt on stdin,
+# so the next turn skips the CLI's start-up time. It ends when its stdin
+# closes, so it never outlives the brain.
+_standby = _Standby()
+atexit.register(_standby.drop)
 
 
 def create(model: str, config: Any) -> ClaudeCodeProvider:
